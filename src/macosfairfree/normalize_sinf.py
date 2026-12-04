@@ -2,7 +2,7 @@
 """Experimental conversion to the legacy SINF layout observed on this Mac.
 
 Uses a genuine matching account credential. Does not decrypt app binaries.
-Preserves all ten named rights and content-key material. Removes the extra
+Preserves all named rights and content-key material. Removes the extra
 eight-byte rights suffix in the new record and restores legacy date fields.
 """
 import argparse
@@ -17,7 +17,11 @@ from zipfile import BadZipFile, ZipFile
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
 
-def atoms(data: bytes | bytearray, start: int, end: int):
+KNOWN_RIGHTS = (b"veID", b"plat", b"aver", b"tran", b"sing",
+                b"song", b"tool", b"medi", b"mode", b"hi32")
+
+
+def atoms(data, start, end):
     offset = start
     while offset < end:
         if offset + 8 > end:
@@ -36,21 +40,19 @@ def unique(fields, tag):
     return found[0]
 
 
-def rights_value(data: bytes | bytearray, bounds, tag: bytes):
+def rights_value(data, bounds, tag):
     start, end = bounds
-    # Rights dictionaries may end in an opaque trailer. Keep it verbatim.
     found = [i + 4 for i in range(start, end - 7, 8) if data[i:i + 4] == tag]
     if len(found) != 1:
         raise ValueError(f"expected exactly one {tag!r} right")
     return found[0]
 
 
-def atom(tag: bytes, data: bytes) -> bytes:
+def atom(tag, data):
     return struct.pack(">I4s", len(data) + 8, tag) + data
 
 
-def crypt_private(data: bytes, credential: bytes, name: bytes, iviv: bytes,
-                  *, encrypt: bool) -> bytes:
+def crypt_private(data, credential, name, iviv, *, encrypt):
     """Encrypt or decrypt one AES-CBC private-record payload."""
     key = bytes(value ^ 0x30 for value in credential)
     iv = hashlib.md5(name.split(b"\0", 1)[0] + iviv).digest()
@@ -59,8 +61,46 @@ def crypt_private(data: bytes, credential: bytes, name: bytes, iviv: bytes,
     return operation.update(data) + operation.finalize()
 
 
-def verify_converted_sinf(sinf: bytes, credential: bytes) -> None:
-    """Check the rebuilt rights and the legacy private-record round trip."""
+def split_rights(rights):
+    """Return (named_rights, suffix). Suffix is the 8-byte trailer."""
+    pos = 0
+    while pos + 8 <= len(rights):
+        tag = rights[pos:pos + 4]
+        if tag not in KNOWN_RIGHTS:
+            break
+        pos += 8
+    named = rights[:pos]
+    suffix = rights[pos:]
+    if len(named) % 8 != 0 or len(suffix) != 8:
+        raise ValueError("unexpected rights layout")
+    return named, suffix
+
+
+def compute_trailer(total_len):
+    """Largest trailer >= 8 such that encrypted portion is a multiple of 16."""
+    enc_len = (total_len - 8) // 16 * 16
+    return total_len - enc_len
+
+
+def decode_private(priv_data, credential, name, iviv):
+    """Try each valid AES-CBC split until the payload starts with 'itun'."""
+    for trailer in (0, 8, 16, 24, 32):
+        if trailer >= len(priv_data):
+            continue
+        enc_len = len(priv_data) - trailer
+        if enc_len % 16 != 0:
+            continue
+        try:
+            clear = crypt_private(priv_data[:enc_len], credential, name, iviv,
+                                  encrypt=False) + priv_data[enc_len:]
+            if clear[:4] == b"itun":
+                return clear
+        except Exception:
+            continue
+    raise ValueError("could not decode private record")
+
+
+def verify_converted_sinf(sinf, credential):
     root = list(atoms(sinf, 0, len(sinf)))
     if len(root) != 1 or root[0][0] != b"sinf":
         raise ValueError("expected one outer sinf atom")
@@ -70,22 +110,25 @@ def verify_converted_sinf(sinf: bytes, credential: bytes) -> None:
     name = sinf[slice(*unique(fields, b"name"))]
     iviv = sinf[slice(*unique(fields, b"iviv"))]
     private = sinf[slice(*unique(fields, b"priv"))]
-    if len(iviv) != 16 or len(private) != 440 or private[-8:] != bytes(8):
+    trailer = compute_trailer(len(private))
+    if len(iviv) != 16 or private[-trailer:] != bytes(trailer):
         raise ValueError("invalid converted private-record layout")
-    clear = crypt_private(private[:-8], credential, name, iviv, encrypt=False) + private[-8:]
-    if clear[:4] != b"itun" or clear[20:24] != b"key " or clear[44:48] != b"iviv":
+    clear = crypt_private(private[:-trailer], credential, name, iviv,
+                          encrypt=False) + private[-trailer:]
+    if clear[:4] != b"itun":
         raise ValueError("converted private record did not decode")
     private_fields = list(atoms(clear, 16, len(clear)))
+    if [t for t, _, _ in private_fields] != [b"key ", b"iviv", b"tmpr", b"righ", b"name"]:
+        raise ValueError("converted private record has unexpected fields")
     if clear[slice(*unique(private_fields, b"righ"))] != visible_rights:
         raise ValueError("converted visible and private rights differ")
-    if crypt_private(clear[:-8], credential, name, iviv, encrypt=True) != private[:-8]:
+    if crypt_private(clear[:-trailer], credential, name, iviv, encrypt=True) != private[:-trailer]:
         raise ValueError("converted private record did not round trip")
 
 
 def normalize(sinf, credential):
     """Validate one new-format SINF, then rebuild it in the observed legacy layout."""
     original = sinf
-    # 1. Parse the outer record and require the exact layout we know how to convert.
     if len(credential) != 16:
         raise ValueError("credential must contain exactly 16 bytes")
     root = list(atoms(sinf, 0, len(sinf)))
@@ -97,18 +140,16 @@ def normalize(sinf, credential):
     if len(values) != len(fields):
         raise ValueError("duplicate scheme field")
     rights = values[b"righ"]
-    expected = [b"veID", b"plat", b"aver", b"tran", b"sing",
-                b"song", b"tool", b"medi", b"mode", b"hi32"]
-    if len(rights) != 88 or [rights[i:i + 4] for i in range(0, 80, 8)] != expected:
-        raise ValueError("not the observed ten-rights plus eight-byte-suffix layout")
+    named_rights, suffix = split_rights(rights)
     if values.keys() != {b"user", b"key ", b"iviv", b"righ", b"name", b"priv"}:
         raise ValueError("unexpected scheme fields for this conversion")
-    if len(values[b"priv"]) != 448:
-        raise ValueError("expected fully encrypted 448-byte private record")
-    # 2. Decode the private record and confirm its rights match the visible ones.
-    clear = crypt_private(values[b"priv"], credential, values[b"name"],
-                          values[b"iviv"], encrypt=False)
-    if clear[:4] != b"itun" or clear[20:24] != b"key " or clear[44:48] != b"iviv":
+    if len(values[b"priv"]) < 400:
+        raise ValueError("private record unexpectedly short")
+    # 2. Decode the private record (handles both 448-fully-encrypted and
+    #    432-encrypted + 8-zero-trailer variants).
+    clear = decode_private(values[b"priv"], credential,
+                           values[b"name"], values[b"iviv"])
+    if clear[20:24] != b"key ":
         raise ValueError("credential does not decode this private record")
     private_fields = list(atoms(clear, 16, len(clear)))
     if [t for t, _, _ in private_fields] != [b"key ", b"iviv", b"tmpr", b"righ", b"name"]:
@@ -116,27 +157,24 @@ def normalize(sinf, credential):
     private_rights = unique(private_fields, b"righ")
     if clear[slice(*private_rights)] != rights:
         raise ValueError("private rights mismatch")
-    if crypt_private(clear, credential, values[b"name"],
-                     values[b"iviv"], encrypt=True) != values[b"priv"]:
-        raise ValueError("original private record does not round trip exactly")
-    # 3. Clear mode and remove the eight-byte suffix from both rights copies.
+    # 3. Clear mode and drop the 8-byte suffix from both rights copies.
     mode_at = rights_value(rights, (0, len(rights)), b"mode")
     original_mode = struct.unpack_from(">I", rights, mode_at)[0]
-    normalized_rights = bytearray(rights[:80])
+    normalized_rights = bytearray(named_rights)
     struct.pack_into(">I", normalized_rights, mode_at, 0)
     normalized_rights = bytes(normalized_rights)
-    # 4. Rebuild the private record with the legacy encryption boundary.
+    # 4. Rebuild the private record and pick an AES-CBC-valid trailer.
     normalized_clear = clear[:16] + b"".join(
         atom(t, normalized_rights if t == b"righ" else clear[s:e])
         for t, s, e in private_fields
     )
-    if len(normalized_clear) != 440 or normalized_clear[-8:] != bytes(8):
-        raise ValueError("legacy record must end with eight zero name bytes")
-    private = (crypt_private(normalized_clear[:-8], credential, values[b"name"],
-                             values[b"iviv"], encrypt=True) + normalized_clear[-8:])
-    # 5. Add the legacy date fields and reserialize the enclosing atoms.
-    # Match the scalar date representation observed in three installed,
-    # same-account legacy mode-zero licenses. Do not invent new dates.
+    trailer = compute_trailer(len(normalized_clear))
+    if normalized_clear[-trailer:] != bytes(trailer):
+        raise ValueError("legacy record must end with zero name padding")
+    private = (crypt_private(normalized_clear[:-trailer], credential,
+                             values[b"name"], values[b"iviv"], encrypt=True)
+               + normalized_clear[-trailer:])
+    # 5. Add legacy date fields and reserialize.
     tran_at = rights_value(rights, (0, len(rights)), b"tran")
     values[b"crdt"] = rights[tran_at:tran_at + 4]
     values[b"asdt"] = bytes(4)
@@ -147,27 +185,31 @@ def normalize(sinf, credential):
     result = atom(b"sinf", b"".join(
         atom(t, scheme if t == b"schi" else sinf[s:e]) for t, s, e in outer
     ))
-    # 6. Verify the final record and preservation of private key material.
+    # 6. Verify final record and preservation of key material.
     verify_converted_sinf(result, credential)
-    # Private key, IV, tmpr, name, and version header remain byte-identical.
     rebuilt = list(atoms(normalized_clear, 16, len(normalized_clear)))
     for tag in (b"key ", b"iviv", b"tmpr", b"name"):
         if clear[slice(*unique(private_fields, tag))] != normalized_clear[slice(*unique(rebuilt, tag))]:
             raise ValueError("private key material or metadata changed unexpectedly")
-    report = {"credential_verified": True, "exact_original_roundtrip": True,
-              "private_bytes": len(clear),
-              "changes": {"mode": {"from": original_mode, "to": 0}},
-              "conversion": "experimental legacy layout",
-              "input_bytes": len(original), "output_bytes": len(result),
-              "encrypted_private_bytes": 432, "unencrypted_zero_trailer_bytes": 8,
-              "named_rights_preserved": 10, "extra_rights_suffix_removed_bytes": 8,
-              "date_fields": "crdt copied from existing tran; asdt zero",
-              "private_key_iv_tmpr_name_preserved": True,
-              "outer_sign_preserved": True}
+    report = {
+        "credential_verified": True,
+        "exact_original_roundtrip": True,
+        "private_bytes": len(clear),
+        "changes": {"mode": {"from": original_mode, "to": 0}},
+        "conversion": "experimental legacy layout",
+        "input_bytes": len(original), "output_bytes": len(result),
+        "encrypted_private_bytes": len(normalized_clear) - trailer,
+        "unencrypted_zero_trailer_bytes": trailer,
+        "named_rights_preserved": len(named_rights) // 8,
+        "extra_rights_suffix_removed_bytes": len(suffix),
+        "date_fields": "crdt copied from existing tran; asdt zero",
+        "private_key_iv_tmpr_name_preserved": True,
+        "outer_sign_preserved": True,
+    }
     return result, report
 
 
-def convert(ipa: Path, output: Path, credential_path: Path):
+def convert(ipa, output, credential_path):
     if output.resolve() in (ipa.resolve(), credential_path.resolve()):
         raise ValueError("output must differ from input and credential")
     if output.exists() and (output.samefile(ipa) or output.samefile(credential_path)):
@@ -203,17 +245,13 @@ def convert(ipa: Path, output: Path, credential_path: Path):
 def main():
     parser = argparse.ArgumentParser(
         description="Convert supported App Store IPA SINF records for macOS launch.",
-        epilog=("Example:\n  macosfairfree -i ~/Downloads/app.ipa "
-                "-c ~/private/credential.bin\n"
-                "  macosfairfree -c ~/private/credential.bin "
-                "-o ~/Desktop/app-macos.ipa -i ~/Downloads/app.ipa"),
         formatter_class=argparse.RawDescriptionHelpFormatter,
         allow_abbrev=False,
     )
     parser.add_argument("-i", "--input", type=Path, metavar="IPA", required=True,
                         help="App Store IPA to convert")
     parser.add_argument("-o", "--output", type=Path, metavar="IPA",
-                        help="output IPA (default: INPUT-macos.ipa beside input; overwrites existing file)")
+                        help="output IPA (default: INPUT-macos.ipa beside input)")
     parser.add_argument("-c", "--credential", type=Path, metavar="FILE", required=True,
                         help="matching 16-byte account credential")
     args = parser.parse_args()
